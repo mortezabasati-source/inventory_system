@@ -15,6 +15,7 @@ class AnalysisError(ValueError):
 
 
 SPECS = {
+    "materials": ("Sök insatsvaror/artiklar efter item_id (artikelnummer/Sl), name (del av namn) eller supplier. Visar registrerat inköpspris i SEK, prisenhet, förpackningsmängd och beräknat pris per basenhet. Använd för frågor om vad en råvara kostar, även utan lagersaldo eller BOM.", {"item_id", "name", "supplier", "limit"}, ()),
     "current_stock": ("Aktuellt lagersaldo, inte historiskt saldo", {"item_id", "supplier", "limit"}, ()),
     "inbound": ("Inleveranser i basenheter", {"item_id", "supplier", "start_date", "end_date", "group_by", "limit"}, ("item", "supplier", "day", "total")),
     "production": ("Producerade antal, inte försäljning", {"product_id", "start_date", "end_date", "group_by", "limit"}, ("product", "day", "total")),
@@ -36,6 +37,8 @@ def declarations():
                 spec["enum"] = list(groups)
             if field == "limit":
                 spec["description"] = "Maximum returned rows, 1 to 100; default 100"
+            if field == "name":
+                spec["description"] = "Case-insensitive literal substring of material name"
             properties[field] = spec
         functions.append({"name": name, "description": description,
                           "parameters": {"type": "object", "properties": properties}})
@@ -192,7 +195,40 @@ class AnalysisTools:
                 raise AnalysisError("Artikel saknas i Insatsvara; enhet kan inte fastställas.")
             return result.rename(columns={"Typ": "Unit"})
 
-        if name == "current_stock":
+        if name == "materials":
+            result = materials()
+            result = filtered(result, args, "Sl")
+            if "name" in args:
+                result = result[result["Insatsvara"].astype(str).str.casefold().str.contains(
+                    args["name"].strip().casefold(), regex=False)]
+            result = result.reindex(columns=["Sl", "Insatsvara", "Typ", "Leverantör", "Vikt/Pcs", "Pris (Kr)", "Pris_Enhet"]).copy()
+            if "Pris_Enhet" not in f["Insatsvara"]:
+                result["Pris_Enhet"] = "pkg"
+                warnings.append("Pris_Enhet saknas; pkg (SEK per förpackning) används enligt appens befintliga prisberäkning.")
+            for column in ("Vikt/Pcs", "Pris (Kr)"):
+                values = pd.to_numeric(result[column], errors="coerce")
+                valid = values.notna() & values.map(lambda value: math.isfinite(float(value))) & values.ge(0)
+                if (~valid).any():
+                    warnings.append(f"{int((~valid).sum())} saknade eller ogiltiga {column}-värden; visas som okända, inte noll.")
+                result[column] = values.where(valid)
+            costs = []
+            for _, row in result.iterrows():
+                price, size = row["Pris (Kr)"], row["Vikt/Pcs"]
+                unit = str(row["Pris_Enhet"]).strip().lower()
+                cost = None
+                if pd.notna(price):
+                    if str(row["Typ"]).strip().lower() == "g" and unit in ("g", "kg"):
+                        cost = price / (1000 if unit == "kg" else 1)
+                    elif unit == "pkg" and pd.notna(size) and size > 0:
+                        cost = price / size
+                costs.append(cost)
+            result["Cost_Per_Base_Unit_SEK"] = costs
+            result["Currency"] = "SEK"
+            if result["Cost_Per_Base_Unit_SEK"].isna().any():
+                warnings.append("Pris per basenhet kan inte beräknas för vissa artiklar: kontrollera prisenhet och positiv Vikt/Pcs. Registrerat pris visas när det finns.")
+            result = result.sort_values("Sl", kind="stable")
+            warnings.append("Pris (Kr) är registrerat nuvarande inköpspris per Pris_Enhet (pkg = förpackning). Vikt/Pcs anger antal basenheter (Typ) per förpackning. Cost_Per_Base_Unit_SEK är SEK per Typ; det är inte automatiskt pris per fysisk grönsak. Historiska inköpspriser stöds inte.")
+        elif name == "current_stock":
             insats = materials(stock=True)
             bom = table("BOM", ["Produkt_id", "SI", "Förbrukning"], ["Förbrukning"])
             inbound = table("Inbound_Log", ["SI_Code", "Total_Base_Qty"], ["Total_Base_Qty"])

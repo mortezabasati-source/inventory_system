@@ -64,10 +64,10 @@ def render_chat():
     suggested = None
     if not history:
         st.write("Exempel på frågor")
-        for index, question in enumerate(("Vilka artiklar har negativt lagersaldo?", "Visa produktionen denna månad.", "Vilka produkter har lägst kalkylerad marginal?")):
+        for index, question in enumerate(("Vad kostar artikeln med artikelnummer 580?", "Vilka artiklar har negativt lagersaldo?", "Visa produktionen denna månad.", "Vilka produkter har lägst kalkylerad marginal?")):
             if st.button(question, key=f"analytics_example_{index}"):
                 suggested = question
-    prompt = st.chat_input("Fråga om lager och produktion", max_chars=4000) or suggested
+    prompt = st.chat_input("Fråga om artiklar, inköpspriser, lager och produktion", max_chars=4000) or suggested
     if not prompt:
         return
     with st.chat_message("user"):

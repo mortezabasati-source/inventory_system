@@ -4,7 +4,7 @@ SmartLager is a web-based inventory and production management system built with 
 
 ## Read-only AI analysis (desktop)
 
-The **AI-analys** page answers inventory, inbound delivery, production, consumption,
+The **AI-analys** page answers material details/purchase prices, inventory, inbound delivery, production, consumption,
 stock deviation and calculated margin questions using Gemini. It is available to
 everyone who can open the app, including access to prices and margins. Mobile
 continues to show the inbound registration page only.
@@ -62,9 +62,18 @@ inherited sharing permissions. Registration forms retain their existing writer.
   Google's current offerings and account configuration. This app cannot enforce
   free billing; it neither activates billing nor automatically changes models.
   See [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing).
-- Only six deterministic tools are available. Arguments are validated by the
+- Seven deterministic tools are available. Arguments are validated by the
   server. There is no arbitrary Python/SQL execution, browsing, file access or
   write tool. Cell contents are treated as data, not instructions.
+- The `materials` tool looks up articles by ID, literal case-insensitive name
+  substring or supplier, independently of stock logs and BOM. It returns current
+  registered `Pris (Kr)` in SEK, `Pris_Enhet`, `Vikt/Pcs` and a calculated cost per
+  base unit (`Typ`). A missing `Pris_Enhet` column uses the existing app's `pkg`
+  convention, with an explicit warning. Gram-based prices support `pkg`, `kg`
+  and `g`; other base units support `pkg`. Missing/invalid prices remain unknown,
+  and an invalid conversion never hides an available registered price. A bucket
+  or package price cannot establish the price of one vegetable without its
+  conversion quantity. Historical purchase prices are unavailable.
 - Each question uses one snapshot, independently cached for 60 seconds. **Hämta
   senaste data** invalidates that cached snapshot for the next question. Previous
   answers keep their original evidence and UTC fetch time.

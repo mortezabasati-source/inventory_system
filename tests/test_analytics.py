@@ -62,6 +62,64 @@ class ToolsTests(unittest.TestCase):
         totals = self.tools.execute("inbound", {"group_by": "total"})["rows"]
         self.assertEqual({(row["Unit"], row["Total_Base_Qty"]) for row in totals}, {("g", 1000), ("st", 2)})
 
+    def test_material_price_lookup_without_stock_or_bom_and_no_mutation(self):
+        data = snapshot()
+        data["frames"] = {"Insatsvara": pd.DataFrame([{
+            "Sl": " 580 ", "Insatsvara": "Paprika", "Typ": "Hink",
+            "Vikt/Pcs": 2, "Pris (Kr)": 120, "Leverantör": "Nelins"}])}
+        original = data["frames"]["Insatsvara"].copy(deep=True)
+        result = AnalysisTools(data).execute("materials", {"item_id": "580"})
+        row = result["rows"][0]
+        self.assertEqual(row["Pris (Kr)"], 120)
+        self.assertEqual(row["Pris_Enhet"], "pkg")
+        self.assertEqual(row["Cost_Per_Base_Unit_SEK"], 60)
+        self.assertEqual(row["Typ"], "Hink")
+        self.assertEqual(result["sources"], ["Insatsvara"])
+        self.assertTrue(any("fysisk grönsak" in warning for warning in result["warnings"]))
+        pd.testing.assert_frame_equal(original, data["frames"]["Insatsvara"])
+
+    def test_material_price_units_match_product_cost(self):
+        for unit, size, price, expected in [("pkg", 500, 40, .08), ("kg", 0, 40, .04), ("g", 500, 2, 2)]:
+            with self.subTest(unit=unit):
+                data = snapshot()
+                data["frames"]["Insatsvara"] = data["frames"]["Insatsvara"].iloc[:1].copy()
+                data["frames"]["Insatsvara"]["Pris_Enhet"] = unit
+                data["frames"]["Insatsvara"]["Vikt/Pcs"] = size
+                data["frames"]["Insatsvara"]["Pris (Kr)"] = price
+                result = AnalysisTools(data).execute("materials", {})
+                self.assertAlmostEqual(result["rows"][0]["Cost_Per_Base_Unit_SEK"], expected)
+                costs = calculate_product_cost_and_margin(pd.DataFrame([{"Produkt_id": "501"}]), data["frames"]["BOM"].iloc[:0], data["frames"]["Insatsvara"])
+                self.assertAlmostEqual(costs.iloc[0]["Kostpris"], expected)
+
+    def test_material_search_is_literal_filtered_and_bounded(self):
+        data = snapshot()
+        data["frames"]["Insatsvara"].loc[0, "Insatsvara"] = "Flour [fine]"
+        tools = AnalysisTools(data)
+        self.assertEqual(tools.execute("materials", {"name": " [FINE] ", "supplier": "S1"})["rows"][0]["Sl"], "501")
+        self.assertEqual(tools.execute("materials", {"name": "Paprika"})["rows"], [])
+        self.assertEqual(tools.execute("materials", {"item_id": "unknown"})["rows"], [])
+        result = tools.execute("materials", {"limit": 1})
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["total_rows"], 2)
+
+    def test_unknown_material_prices_are_not_zero_and_do_not_block_lookup(self):
+        for value in (None, "", "bad", float("inf"), -1):
+            with self.subTest(value=value):
+                data = snapshot()
+                data["frames"]["Insatsvara"]["Pris (Kr)"] = pd.Series([value, 2], dtype=object)
+                rows = AnalysisTools(data).execute("materials", {})["rows"]
+                self.assertIsNone(rows[0]["Pris (Kr)"])
+                self.assertIsNone(rows[0]["Cost_Per_Base_Unit_SEK"])
+                self.assertEqual(rows[1]["Cost_Per_Base_Unit_SEK"], 2)
+        data = snapshot()
+        data["frames"]["Insatsvara"]["Vikt/Pcs"] = 0
+        result = AnalysisTools(data).execute("materials", {"item_id": "501"})
+        self.assertEqual(result["rows"][0]["Pris (Kr)"], 50)
+        self.assertIsNone(result["rows"][0]["Cost_Per_Base_Unit_SEK"])
+        data["frames"]["Insatsvara"]["Pris (Kr)"] = 0
+        data["frames"]["Insatsvara"]["Vikt/Pcs"] = 1
+        self.assertEqual(AnalysisTools(data).execute("materials", {})["rows"][0]["Cost_Per_Base_Unit_SEK"], 0)
+
     def test_bom_and_log_material_columns_do_not_collide(self):
         data = snapshot()
         data["frames"]["BOM"]["Insatsvara"] = "Outdated BOM name"
@@ -84,7 +142,7 @@ class ToolsTests(unittest.TestCase):
         self.assertEqual(self.tools.execute("current_stock", {"item_id": "unknown"})["rows"], [])
         empty = snapshot()
         empty["frames"] = {name: frame.iloc[:0] for name, frame in empty["frames"].items()}
-        for name in ("current_stock", "inbound", "production", "consumption", "deviations", "margins"):
+        for name in ("materials", "current_stock", "inbound", "production", "consumption", "deviations", "margins"):
             self.assertEqual(AnalysisTools(empty).execute(name, {})["rows"], [])
 
     def test_validation_rejects_arbitrary_operations(self):
@@ -238,6 +296,14 @@ class AgentTests(unittest.TestCase):
         config = self.client.models.generate_content.call_args.kwargs["config"]
         self.assertTrue(config.automatic_function_calling.disable)
 
+    def test_material_price_tool_is_available_and_returns_evidence(self):
+        self.client.models.generate_content.side_effect = [
+            response(calls=[("materials", {"item_id": "501"})]), response("50 SEK per förpackning.")]
+        result = self.ask("Vad kostar artikel 501?")
+        self.assertEqual(result["evidence"][0]["rows"][0]["Pris (Kr)"], 50)
+        config = self.client.models.generate_content.call_args.kwargs["config"]
+        self.assertIn("materials", {entry.name for entry in config.tools[0].function_declarations})
+
     def test_real_sdk_serialization_without_network(self):
         requests = []
 
@@ -251,7 +317,7 @@ class AgentTests(unittest.TestCase):
             result = answer_question("Visa produktion", [], self.tools, "fake-secret", "fake-model", client=client)
         self.assertEqual(len(requests), 2)
         self.assertEqual(result["evidence"][0]["rows"][0]["Quantity_Produced"], 3)
-        self.assertEqual(len(requests[0]["tools"][0]["functionDeclarations"]), 6)
+        self.assertEqual(len(requests[0]["tools"][0]["functionDeclarations"]), 7)
         self.assertNotIn("fake-secret", json.dumps(requests))
         self.assertIn("functionResponse", json.dumps(requests[1]))
 

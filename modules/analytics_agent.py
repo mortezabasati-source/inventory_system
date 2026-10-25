@@ -6,8 +6,16 @@ from zoneinfo import ZoneInfo
 from modules.analytics_tools import AnalysisError, declarations
 
 SYSTEM = """You are SmartLager's read-only data analyst. Respond in the user's language.
-Only analyze inventory, inbound deliveries, production, BOM consumption, deviations,
-and calculated current product margins. Never claim to write, edit or delete data.
+Analyze material/article details and purchase prices, inventory, inbound deliveries,
+production, BOM consumption, deviations, and calculated current product margins.
+Never claim to write, edit or delete data.
+For material prices or article lookup use materials, not margins or current_stock.
+Search by name when an article number is unknown; use the returned ID in other tools.
+Report both the registered price basis and any calculated base-unit price. Do not
+equate a package, gram or bucket with one physical vegetable or piece. If that
+conversion is missing, give the available price and explain the missing conversion.
+Check the relevant tool before saying registered data is unavailable. Previous
+answers may describe outdated capabilities; use the tools available in this turn.
 Use the provided tools for every factual numeric answer. Compute with tools, never
 invent numbers or treat missing data as zero. Ask for clarification when necessary.
 Historical stock, actual sales profit and historical BOM/prices are not supported.
@@ -97,7 +105,7 @@ def answer_question(prompt, history, tools, api_key, model, client=None):
                 if not text:
                     raise AnalysisError("AI-tjänsten returnerade ett ogiltigt svar.")
                 if not evidence:
-                    text = "Jag kan bara läsa och analysera data. Fråga om lagersaldo, inleveranser, produktion, förbrukning, avvikelser eller marginaler; ange gärna artikel och period."
+                    text = "Jag kan läsa och analysera artikeluppgifter, inköpspriser, lagersaldo, inleveranser, produktion, förbrukning, avvikelser och marginaler; ange gärna artikelnummer eller namn och eventuell period."
                 elif all(entry.get("error") for entry in evidence):
                     text = "Analysen kunde inte utföras: " + " ".join(dict.fromkeys(warning for entry in evidence for warning in entry["warnings"]))
                 return {"answer": text, "evidence": evidence}
