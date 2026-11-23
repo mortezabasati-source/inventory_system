@@ -4,7 +4,8 @@ SmartLager is a web-based inventory and production management system built with 
 
 ## Read-only AI analysis (desktop)
 
-The **AI-analys** page answers material details/purchase prices, inventory, inbound delivery, production, consumption,
+The **AI-analys** page answers material/product details, purchase and selling prices,
+recipes, inventory quantities and value, inbound delivery, production, consumption,
 stock deviation and calculated margin questions using Gemini. It is available to
 everyone who can open the app, including access to prices and margins. Mobile
 continues to show the inbound registration page only.
@@ -58,11 +59,18 @@ inherited sharing permissions. Registration forms retain their existing writer.
   tool results, rather than the entire workbook. Questions and analysis results
   leave the application and are processed by Google. Review the current
   [Gemini terms](https://ai.google.dev/gemini-api/terms) for your account and region.
+- Larger tool tables are sent as column names plus row arrays, retaining all
+  values, warnings and pagination metadata. The app retains the original named
+  rows for evidence display. Small results retain their original format when
+  compaction would increase size. Production-by-product results include available
+  product names and a `totals` table over the complete selection before pagination,
+  avoiding separate catalog and sum lookups for those facts. Evidence displays
+  these totals separately from the selected page.
 - The default model is configurable. Free-tier availability and quotas depend on
   Google's current offerings and account configuration. This app cannot enforce
   free billing; it neither activates billing nor automatically changes models.
   See [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing).
-- Seven deterministic tools are available. Arguments are validated by the
+- Ten deterministic data tools and a clarification tool are available. Arguments are validated by the
   server. There is no arbitrary Python/SQL execution, browsing, file access or
   write tool. Cell contents are treated as data, not instructions.
 - The `materials` tool looks up articles by ID, literal case-insensitive name
@@ -74,19 +82,45 @@ inherited sharing permissions. Registration forms retain their existing writer.
   and an invalid conversion never hides an available registered price. A bucket
   or package price cannot establish the price of one vegetable without its
   conversion quantity. Historical purchase prices are unavailable.
+- `products` searches product IDs/names and selling prices without requiring BOM
+  or material costs. `recipe` reads direct BOM ingredients and scales quantities
+  with `quantity`; nested products remain separate components. `inventory_value`
+  multiplies current material stock by current base-unit purchase costs in SEK,
+  including negative stock. This is not historical book value. Missing prices
+  remain unknown. Use `item_name` or `product_name` for case-insensitive literal
+  name filters in stock/log/margin tools; ambiguous matches remain visible.
+- Every data tool supports `summary` (`count`, `sum`, `average`, `min`, `max`)
+  and an allowlisted `metric`. Summaries use the entire filtered result before
+  pagination, keep quantities separated by unit, and report unknown counts;
+  a missing value makes that numeric aggregate unknown rather than a partial
+  total. `count` counts result rows (after any log grouping), not original log
+  entries. Percentage margins cannot be summed; their average is unweighted.
+  `sort_by` and `sort_order` rank the complete result before pagination.
 - Each question uses one snapshot, independently cached for 60 seconds. **Hämta
   senaste data** invalidates that cached snapshot for the next question. Previous
   answers keep their original evidence and UTC fetch time.
-- Each question allows at most five model requests, eight tool executions and
+- Each question allows at most eight model requests (including retries), twelve tool executions and
   4,000 input characters. The last model request is reserved for a summary with
   function calling disabled. Repeated identical tool requests reuse the result
-  from the same snapshot and trigger summarization. If the model still requests
+  from the same snapshot. Two consecutive tool rounds without new results
+  trigger summarization, leaving room to recover from a repeated request.
+  A response without successful evidence receives one recovery prompt to choose
+  a relevant tool or ask a specific clarification. `request_clarification` lets
+  the assistant preserve such questions and explain unsupported requests.
+  If the model still requests
   tools during summarization, collected evidence is retained with a limitation
   notice. These application limits apply to both free and paid API accounts.
-  Each tool returns at most 100 rows and reports
-  truncation. Stock is sorted by increasing stock and margins by increasing
-  margin before limiting; other results use ascending group keys. Questions
-  needing omitted rows must be narrowed. Quantities remain separated by unit.
+  Each data tool returns at most 100 rows per page and reports `offset`,
+  `next_offset`, and truncation. Use the returned next offset for another page
+  or a summary for a complete aggregate. Default stock order is increasing
+  stock and margin order is increasing margin; other results use ascending
+  IDs/group keys. Explicit sorting overrides those defaults.
+- Targeted requests select matching records and required dependencies before
+  numeric validation. A bad opening balance for another material or a missing
+  recipe for an unrelated product no longer blocks a valid targeted lookup.
+  Margin validation still follows nested BOM dependencies and rejects relevant
+  cycles, missing costs and invalid numbers. Stock/consumption use direct BOM
+  dependencies, matching the operational stock engine.
 - Computations use current BOM and prices. Stock and consumption preserve the
   existing app's direct BOM calculation; margin costing supports nested BOM.
   There is no historical BOM/price versioning, historical stock reconstruction,
@@ -109,8 +143,56 @@ inherited sharing permissions. Registration forms retain their existing writer.
 - History is limited to ten turns in the current Streamlit session and disappears
   on session expiry, including idle disconnection. **Rensa konversation** clears
   it immediately. It is not written to Sheets or another database.
-- API requests have a 30-second timeout, with automatic retries disabled. Key,
-  quota and network failures show sanitized messages without upstream details.
+- API requests have a 30-second timeout, with SDK retries disabled. The app allows
+  **one transient retry per question**, after one second, for HTTP 500/502/503/504
+  and transport timeouts/network interruptions when the request budget permits.
+  It retries only the failed model request with the same input, without rerunning
+  tools or reloading Sheets. Authentication, invalid-model and quota errors are
+  not retried. A final summary request remains reserved within the budget.
+- If the model fails after a successful tool lookup, collected evidence is
+  returned and saved in chat history with `partial=true`, a visible warning and
+  the request reference. This applies to exhausted transient retries, permanent
+  model errors, and unusable model responses. The warning says the analysis may
+  be incomplete; existing truncation/unknown-value warnings remain visible.
+  Failures before any successful lookup still show a sanitized error. No raw
+  provider exception strings are displayed.
+
+### Assistant operation log
+
+The app automatically creates `logs/assistant.jsonl` on the first request. Each
+line is a JSON event with a UTC timestamp, process ID and request ID. The same
+request ID appears as **Analysreferens** below the answer or error, and connects
+snapshot loading, model requests, tool execution and completion events.
+
+The log records tool names and argument **names**, returned/total row counts,
+truncation, cache hits, elapsed milliseconds, token counts when supplied by the
+model, classified errors, recovery attempts and the reason analysis ended
+(`answered`, `clarification`, `tool_errors`, `no_evidence`, `budget_fallback`,
+`model_unavailable`, or `invalid_model_response`). Retry events record attempt
+and request numbers; retries count toward the eight-request budget. Partial
+completions carry `partial=true`. `model_payload_prepared` records original and
+compacted character counts, without the actual payload.
+It does **not** record question/answer text, history text, argument values,
+worksheet cells, credentials, upstream exception messages or model reasoning.
+
+Follow the file during an investigation:
+
+```bash
+tail -f logs/assistant.jsonl
+```
+
+Set the `ANALYTICS_LOG_PATH` environment variable to use another writable file
+location. Files rotate at 5 MiB, retaining three backups (`assistant.jsonl.1`
+through `.3`), for roughly 20 MiB maximum per destination. The default `logs/`
+directory is excluded from Git. Each event is also emitted to stderr for server
+log collection. File-write failures emit `log_write_failed` to stderr and do not
+interrupt the assistant. Streamlit reruns reuse the file handler; threads share
+a lock to keep JSON lines intact. Use a separate destination for each process
+if running multiple worker processes on the same filesystem.
+
+On Cloud Run the local file belongs to one container instance and is temporary;
+use the stderr events in container logs to investigate across instances or
+restarts. No remote logging service or new credentials are required by this code.
 
 ### Verification
 

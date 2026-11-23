@@ -12,7 +12,7 @@ import httpx
 from google import genai
 from google.genai import types
 
-from modules.analytics_agent import answer_question
+from modules.analytics_agent import MAX_AI_REQUESTS, MAX_TOOL_CALLS, answer_question
 from modules.analytics_reader import READ_SCOPE, SHEETS, configuration, load_snapshot
 from modules.analytics_tools import AnalysisError, AnalysisTools
 from modules.product_cost import calculate_product_cost_and_margin
@@ -317,12 +317,12 @@ class AgentTests(unittest.TestCase):
             result = answer_question("Visa produktion", [], self.tools, "fake-secret", "fake-model", client=client)
         self.assertEqual(len(requests), 2)
         self.assertEqual(result["evidence"][0]["rows"][0]["Quantity_Produced"], 3)
-        self.assertEqual(len(requests[0]["tools"][0]["functionDeclarations"]), 7)
+        self.assertEqual(len(requests[0]["tools"][0]["functionDeclarations"]), 11)
         self.assertNotIn("fake-secret", json.dumps(requests))
         self.assertIn("functionResponse", json.dumps(requests[1]))
 
     def test_unknown_tool_and_write_request_cannot_execute(self):
-        self.client.models.generate_content.side_effect = [response(calls=[("delete_sheet", {})]), response("Kan inte ändra.")]
+        self.client.models.generate_content.side_effect = [response(calls=[("delete_sheet", {})]), response("Kan inte ändra."), response("Kan inte ändra.")]
         with patch.object(self.tools, "execute", wraps=self.tools.execute) as execute:
             result = self.ask("Delete all data")
             execute.assert_called_once_with("delete_sheet", {})
@@ -334,37 +334,37 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("99999", self.ask()["answer"])
 
     def test_call_budgets(self):
-        self.client.models.generate_content.side_effect = [response(calls=[("production", {"limit": limit})]) for limit in (1, 2, 3, 4)] + [response("Sammanfattning av insamlad produktion.")]
+        self.client.models.generate_content.side_effect = [response(calls=[("production", {"limit": limit})]) for limit in range(1, MAX_AI_REQUESTS)] + [response("Sammanfattning av insamlad produktion.")]
         result = self.ask()
-        self.assertEqual(self.client.models.generate_content.call_count, 5)
-        self.assertEqual(len(result["evidence"]), 4)
+        self.assertEqual(self.client.models.generate_content.call_count, MAX_AI_REQUESTS)
+        self.assertEqual(len(result["evidence"]), MAX_AI_REQUESTS - 1)
         self.assertEqual(self.client.models.generate_content.call_args.kwargs["config"].tool_config.function_calling_config.mode, "NONE")
         self.client.reset_mock(side_effect=True)
-        self.client.models.generate_content.return_value = response(calls=[("production", {})] * 9)
-        with patch.object(self.tools, "execute") as execute, self.assertRaisesRegex(AnalysisError, "åtta"):
+        self.client.models.generate_content.return_value = response(calls=[("production", {})] * (MAX_TOOL_CALLS + 1))
+        with patch.object(self.tools, "execute") as execute, self.assertRaisesRegex(AnalysisError, str(MAX_TOOL_CALLS)):
             self.ask()
         execute.assert_not_called()
 
-    def test_repeated_tool_uses_cache_then_forces_summary(self):
+    def test_repeated_tool_uses_cache_without_forcing_summary_immediately(self):
         self.client.models.generate_content.side_effect = [response(calls=[("production", {})]), response(calls=[("production", {})]), response("Tre producerade.")]
         with patch.object(self.tools, "execute", wraps=self.tools.execute) as execute:
             result = self.ask()
         execute.assert_called_once_with("production", {})
         self.assertEqual(len(result["evidence"]), 1)
         self.assertEqual(self.client.models.generate_content.call_count, 3)
-        self.assertEqual(self.client.models.generate_content.call_args.kwargs["config"].tool_config.function_calling_config.mode, "NONE")
+        self.assertIsNone(self.client.models.generate_content.call_args.kwargs["config"].tool_config)
 
     def test_real_sdk_disables_function_calls_on_summary_request(self):
         requests = []
 
         def handle(request):
             requests.append(json.loads(request.content))
-            part = {"functionCall": {"name": "production", "args": {}}} if len(requests) < 3 else {"text": "Tre producerade."}
+            part = {"functionCall": {"name": "production", "args": {}}} if len(requests) < 4 else {"text": "Tre producerade."}
             return httpx.Response(200, json={"candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}]})
 
         with genai.Client(api_key="fake-secret", http_options=types.HttpOptions(client_args={"transport": httpx.MockTransport(handle)})) as client:
             result = answer_question("Visa produktion", [], self.tools, "fake-secret", "fake-model", client=client)
-        self.assertEqual(len(requests), 3)
+        self.assertEqual(len(requests), 4)
         self.assertEqual(requests[-1]["toolConfig"]["functionCallingConfig"]["mode"], "NONE")
         self.assertEqual(len(result["evidence"]), 1)
 
@@ -373,15 +373,15 @@ class AgentTests(unittest.TestCase):
         result = self.ask()
         self.assertEqual(len(result["evidence"]), 1)
         self.assertIn("underlag", result["answer"])
-        self.assertEqual(self.client.models.generate_content.call_count, 3)
+        self.assertEqual(self.client.models.generate_content.call_count, 4)
 
-    def test_eighth_tool_request_reserves_next_round_for_summary(self):
-        calls = [("production", {"limit": limit}) for limit in range(1, 9)]
+    def test_tool_budget_reserves_next_round_for_summary(self):
+        calls = [("production", {"limit": limit}) for limit in range(1, MAX_TOOL_CALLS + 1)]
         self.client.models.generate_content.side_effect = [response(calls=calls), response("Sammanfattning.")]
         with patch.object(self.tools, "execute", wraps=self.tools.execute) as execute:
             result = self.ask()
-        self.assertEqual(execute.call_count, 8)
-        self.assertEqual(len(result["evidence"]), 8)
+        self.assertEqual(execute.call_count, MAX_TOOL_CALLS)
+        self.assertEqual(len(result["evidence"]), MAX_TOOL_CALLS)
         self.assertEqual(self.client.models.generate_content.call_args.kwargs["config"].tool_config.function_calling_config.mode, "NONE")
 
     def test_secret_redaction_quota_and_no_retry(self):
