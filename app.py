@@ -15,6 +15,7 @@ from builtins import Exception
 sys.path.append(os.path.join(os.path.dirname(__file__), 'modules'))
 from modules.product_cost import calculate_product_cost_and_margin, calculate_ingredient_breakdown
 from modules.inventory_engine import calculate_current_stock
+from modules.deviation_report import deviation_report
 from modules.gsheet_connector import load_sheet_data, append_rows_to_sheet
 from modules.idle_session import render_idle_guard
 
@@ -808,30 +809,17 @@ elif selected_page == "📉 Avvikelserapport":
         filtered_df = df_dev[mask].copy()
         
         # KPIs
-        # For financial values, we merge with df_insats to get the price per unit
-        df_insats = data.get('df_insats', pd.DataFrame())
-        
-        if not df_insats.empty and 'Sl' in df_insats.columns and 'Pris (Kr)' in df_insats.columns:
-            df_insats_prices = df_insats[['Sl', 'Pris (Kr)', 'Vikt/Pcs']].copy()
-            df_insats_prices['Sl'] = df_insats_prices['Sl'].astype(str)
-            filtered_df['SI_Code'] = filtered_df['SI_Code'].astype(str)
-            
-            merged_dev = pd.merge(filtered_df, df_insats_prices, left_on='SI_Code', right_on='Sl', how='left')
-            
-            # Calculate Base Price (price per base unit, e.g., per gram if Vikt/Pcs exists)
-            merged_dev['Vikt/Pcs'] = pd.to_numeric(merged_dev['Vikt/Pcs'], errors='coerce').fillna(1.0)
-            merged_dev['Pris (Kr)'] = pd.to_numeric(merged_dev['Pris (Kr)'], errors='coerce').fillna(0.0)
-            merged_dev['Base_Price'] = merged_dev['Pris (Kr)'] / merged_dev['Vikt/Pcs']
-            
-            # Calculate Financial Deviation
-            merged_dev['Financial_Deviation'] = merged_dev['Deviation'] * merged_dev['Base_Price']
-            
-            total_shortage_val = merged_dev[merged_dev['Deviation'] < 0]['Financial_Deviation'].sum()
-            total_surplus_val = merged_dev[merged_dev['Deviation'] > 0]['Financial_Deviation'].sum()
-        else:
-            total_shortage_val = 0.0
-            total_surplus_val = 0.0
-            
+        filtered_df, total_shortage_val, total_surplus_val = deviation_report(
+            filtered_df, data.get('df_insats', pd.DataFrame())
+        )
+        repeated = filtered_df.loc[filtered_df.duplicated(), 'Datum']
+        if not repeated.empty:
+            dates = repeated.dt.strftime('%Y-%m-%d').value_counts().sort_index()
+            details = ", ".join(f"{day} ({count})" for day, count in dates.items())
+            st.warning(
+                f"Antal dubbletter: {len(repeated)}. Datum (antal): {details}. "
+                "Alla registreringar ingår i både tabellen och summorna."
+            )
         total_checks = len(filtered_df)
         
         kpi1, kpi2, kpi3 = st.columns(3)
@@ -881,18 +869,6 @@ elif selected_page == "📉 Avvikelserapport":
         st.subheader("Historik för stickprov")
         
         if not filtered_df.empty:
-            if 'Financial_Deviation' in merged_dev.columns:
-                # Need to ensure Datum is the same type in both before merging
-                filtered_df['Datum'] = pd.to_datetime(filtered_df['Datum'])
-                merged_dev['Datum'] = pd.to_datetime(merged_dev['Datum'])
-                
-                filtered_df = pd.merge(
-                    filtered_df, 
-                    merged_dev[['Datum', 'SI_Code', 'Financial_Deviation', 'Vikt/Pcs']], 
-                    on=['Datum', 'SI_Code'], 
-                    how='left'
-                ).drop_duplicates()
-                
             # فرمت تاریخ برای نمایش
             filtered_df['Datum'] = filtered_df['Datum'].dt.strftime('%Y-%m-%d')
             
